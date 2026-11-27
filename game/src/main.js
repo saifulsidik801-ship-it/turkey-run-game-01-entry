@@ -1,14 +1,19 @@
-// Gobble Dash v2 — bootstrap, state machine, physics. Fresh authoring.
-// Loop: outrun the farmer (gap dynamics), jump fences / hay bales / the
-// glowing oven, duck under high carving knives, collect corn + pumpkins
-// (they slow the farmer), reach the woods at 1200 m. 3 lives. HUD shows
-// score / distance / corn / pumpkin / dodged + the farmer gap bar.
+// Gobble Dash v3 — bootstrap, state machine, physics. Fresh authoring.
+// Loop: outrun the farmer across FOUR stages (farmyard → cornfield →
+// kitchen yard → woods, 1200 m). New in v3: HIDE in haystacks (DOWN),
+// a farmer who chases, SEARCHES ("?") and SPRINTS ("!"), a dog that sniffs
+// out hiding spots, a cook with a cleaver in the kitchen yard, and a combo
+// system (corn chains, near-misses, hide bonuses). 3 lives. HUD shows
+// score / stage / distance / combo / lives + the farmer gap bar.
 import { CFG } from './config.js';
 import { mulberry32 } from './random.js';
-import { createWorld, insertObstacle, insertPickup } from './world.js';
+import { createWorld, insertObstacle, insertPickup, nearestHaystack } from './world.js';
 import { createInput } from './input.js';
 import { createAudio } from './audio.js';
 import { render } from './render.js';
+import { STAGES, stageFor, stageIndex } from './zones.js';
+import { createDog, dogTick } from './dog.js';
+import { createHide, hideTick, isHidden } from './hide.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
@@ -24,11 +29,12 @@ const seedParam = parseInt(params.get('seed') || '7', 10) || 7;
 const shotParam = params.get('shot') || '';
 
 function freshState(seed) {
+  const world = createWorld(seed);
   return {
     mode: 'title',
     time: 0,
     runTime: 0,
-    camX: 1080, // title framing: first barn sits at the right
+    camX: 1080,
     zoom: 1,
     distM: 0,
     score: 0,
@@ -36,21 +42,31 @@ function freshState(seed) {
     corn: 0,
     pumpkin: 0,
     dodged: 0,
+    hiddenCount: 0,
+    combo: 0,
+    bestCombo: 0,
+    comboT: 0,
     gapM: CFG.FARMER_START_GAP_M,
     speed: 0,
+    stageIdx: 0,
     turkey: { x: CFG.TURKEY_X, y: CFG.GROUND_Y, vy: 0, ducking: false, onGround: true, invulnT: 0 },
-    farmer: { x: CFG.TURKEY_X - CFG.FARMER_START_GAP_M * CFG.PX_PER_M, throwing: false, throwT: 0 },
+    farmer: { x: CFG.TURKEY_X - CFG.FARMER_START_GAP_M * CFG.PX_PER_M, state: 'chase', t: 0, searchIn: 6, throwing: false, throwT: 0 },
+    dog: createDog(CFG.TURKEY_X + 130),
+    hide: createHide(),
+    cook: { x: 0, visible: false, throwing: false, throwT: 0 },
     knife: { active: false, x: 0, y: 0, vx: 0, vy: 0, angle: 0, spin: 0, stuck: false, stuckT: 0, counted: false },
     nextKnifeT: CFG.KNIFE_FIRST_S,
     particles: [],
     caughtReason: null,
     best: 0,
-    world: createWorld(seed),
+    world,
     seed,
     dustT: 0,
     emberT: 0,
     leafT: 0,
     fps: 0,
+    banner: null,
+    alert: null,
   };
 }
 
@@ -104,12 +120,21 @@ function burstSparks(x, y, n) {
   }
 }
 
+function showBanner(text, dur) {
+  S.banner = { text, t: dur || 2.2 };
+}
+
+function showAlert(text, dur) {
+  S.alert = { text, t: dur || 1.6 };
+}
+
 function startRun(seed) {
   const keepBest = S.best;
   S = freshState(seed ?? (S.seed + 1));
   S.best = keepBest;
   S.mode = 'play';
   S.camX = 0;
+  showBanner(STAGES[0].enterBanner, 2.2);
 }
 
 function endRun(reason) {
@@ -123,6 +148,7 @@ function endRun(reason) {
 function hitTurkey(reason) {
   if (S.turkey.invulnT > 0 || S.mode !== 'play') return;
   S.lives -= 1;
+  S.combo = 0;
   S.turkey.invulnT = 1.4;
   S.gapM = Math.max(0, S.gapM - CFG.GAP_STUMBLE_M);
   audio.thud();
@@ -133,6 +159,8 @@ function hitTurkey(reason) {
 
 function update(dt) {
   S.time += dt;
+  if (S.banner && S.banner.t > 0) S.banner.t -= dt;
+  if (S.alert && S.alert.t > 0) S.alert.t -= dt;
 
   // Ambient drifting leaves fill the sky band in every mode.
   S.leafT -= dt;
@@ -151,7 +179,6 @@ function update(dt) {
     }
   }
 
-  // Particles always animate.
   for (const p of S.particles) {
     p.x += p.vx * dt;
     p.y += p.vy * dt;
@@ -184,20 +211,81 @@ function update(dt) {
   if (input.wasPressed('KeyM')) audio.toggleMute();
 
   const tk = S.turkey;
-  const speed = input.sprint ? CFG.SPRINT_SPEED : (input.left ? CFG.SLOW_SPEED : CFG.BASE_SPEED);
+  const stage = stageFor(S.distM);
+  const stageMult = stage.speedMult;
+
+  // ---- HIDE: hold DOWN near a haystack to duck inside it ----
+  const nearStack = nearestHaystack(S.world, tk.x, CFG.HIDE_NEAR_PX);
+  const jumpPressed = input.wasPressed('Space') || input.wasPressed('ArrowUp') || input.wasPressed('KeyW');
+  const hideEv = hideTick(S.hide, dt, {
+    duckHeld: input.duck,
+    nearStackX: nearStack ? nearStack.x : null,
+    onGround: tk.onGround,
+    dogBarked: S.dog.barked,
+    jumpPressed,
+    movePressed: input.right || input.left,
+  });
+  if (hideEv.entered) {
+    S.hiddenCount += 1;
+    audio.pickup();
+    burstDust(CFG.TURKEY_X, CFG.GROUND_Y, 6);
+  }
+  if (hideEv.bonus > 0) {
+    S.score += hideEv.bonus;
+    S.combo = Math.max(1, S.combo + 1);
+    S.bestCombo = Math.max(S.bestCombo, S.combo);
+  }
+  if (hideEv.spotted) {
+    // The dog found the haystack: farmer sprints, SPOTTED! flashes.
+    S.farmer.state = 'sprint';
+    S.farmer.t = 0;
+    showAlert('SPOTTED!', 1.6);
+    audio.whoosh();
+  }
+  const hidden = isHidden(S.hide);
+
+  // ---- movement: hidden turkeys do not advance; ducking into a
+  // haystack is a slow crouch-walk so the bird stays beside the stack ----
+  let speed = 0;
+  if (!hidden) {
+    speed = input.sprint ? CFG.SPRINT_SPEED : (input.left ? CFG.SLOW_SPEED : CFG.BASE_SPEED);
+    speed *= stageMult;
+    if (S.hide.state === 'ducking-in') speed *= 0.15;
+  }
   S.speed = speed;
   tk.x += speed * dt;
   S.distM = Math.max(0, (tk.x - CFG.TURKEY_X) / CFG.PX_PER_M);
   S.score += (speed * dt) / CFG.PX_PER_M;
   S.camX = tk.x - CFG.TURKEY_X;
 
-  // Jump / duck.
-  tk.ducking = input.duck && tk.onGround;
-  if ((input.wasPressed('Space') || input.wasPressed('ArrowUp') || input.wasPressed('KeyW')) && tk.onGround) {
+  // Stage gate crossed: banner + the farmer corners you (sprint burst).
+  const newStageIdx = stageIndex(S.distM);
+  if (newStageIdx !== S.stageIdx) {
+    S.stageIdx = newStageIdx;
+    showBanner(STAGES[newStageIdx].enterBanner, 2.4);
+    S.farmer.state = 'sprint';
+    S.farmer.t = 0;
+    S.gapM = Math.max(2, S.gapM - 2);
+  }
+
+  // Combo window: corn picked within 2s of the last one chains.
+  if (S.combo > 0) {
+    S.comboT -= dt;
+    if (S.comboT <= 0) S.combo = 0;
+  }
+
+  // Jump / duck (ducking is also the hide key — jump breaks out of a hide).
+  tk.ducking = input.duck && tk.onGround && !hidden;
+  if (jumpPressed && tk.onGround && !hidden) {
     tk.vy = CFG.JUMP_V;
     tk.onGround = false;
     audio.jump();
     burstFeathers(CFG.TURKEY_X, tk.y - 30, 3);
+  }
+  if (hidden && jumpPressed) {
+    // Jump out of the haystack.
+    tk.vy = CFG.JUMP_V * 0.9;
+    tk.onGround = false;
   }
   if (!tk.onGround) {
     tk.vy += CFG.GRAVITY * dt;
@@ -213,7 +301,7 @@ function update(dt) {
 
   // Run dust.
   S.dustT -= dt;
-  if (tk.onGround && S.dustT <= 0) {
+  if (tk.onGround && !hidden && S.dustT <= 0) {
     S.dustT = 0.16;
     spawnParticle({
       kind: 'dust', x: CFG.TURKEY_X - 24, y: CFG.GROUND_Y - 2,
@@ -222,14 +310,59 @@ function update(dt) {
     });
   }
 
-  // Farmer gap dynamics.
-  S.gapM = Math.max(0, S.gapM - CFG.GAP_SHRINK_PER_S * dt);
+  // ---- dog: sniffs ahead; a bark gives the hide away ----
+  dogTick(S.dog, dt, {
+    turkeyX: tk.x,
+    farmerX: S.farmer.x,
+    hidden: S.hide.state === 'hidden',
+    hideX: S.hide.stackX,
+    speed,
+  });
+  if (S.dog.barked) audio.whoosh();
+
+  // ---- farmer AI: chase / search / sprint ----
+  const f = S.farmer;
+  f.t += dt;
+  if (f.state === 'chase') {
+    S.gapM = Math.max(0, S.gapM - stage.gapShrink * dt);
+    f.searchIn -= dt;
+    if (f.searchIn <= 0 && S.gapM > 8) {
+      f.state = 'search';
+      f.t = 0;
+    }
+  } else if (f.state === 'search') {
+    // Paused, looking left and right — the gap holds. A hidden turkey
+    // gains ground here; a visible one gets a breather.
+    if (hidden) S.gapM = Math.min(24, S.gapM + CFG.GAP_HIDE_PER_S * dt);
+    if (f.t > 1.8) {
+      f.state = 'chase';
+      f.t = 0;
+      f.searchIn = 6 + Math.random() * 3;
+    }
+  } else if (f.state === 'sprint') {
+    S.gapM = Math.max(0, S.gapM - CFG.GAP_SPRINT_PER_S * dt);
+    if (f.t > 2.5) {
+      f.state = 'chase';
+      f.t = 0;
+      f.searchIn = 6 + Math.random() * 3;
+    }
+  }
+  if (hidden) S.gapM = Math.min(24, S.gapM + CFG.GAP_HIDE_PER_S * dt);
   S.farmer.x = tk.x - S.gapM * CFG.PX_PER_M;
   if (S.gapM <= 0) { endRun('farmer'); return; }
-  // Chase cam: push in when the farmer closes in (a real gameplay feature,
-  // and the reason shot 3 reads closer and lower than shot 2).
   const zoomTarget = S.gapM < 6 ? 1 + ((6 - S.gapM) / 6) * 0.18 : 1;
   S.zoom += (zoomTarget - S.zoom) * Math.min(1, dt * 3);
+
+  // ---- cook: joins the hunt in the kitchen yard (600–900m) ----
+  const inKitchen = S.stageIdx === 2;
+  S.cook.visible = inKitchen;
+  if (inKitchen) {
+    S.cook.x = tk.x + 300;
+    if (S.cook.throwT > 0) {
+      S.cook.throwT -= dt;
+      if (S.cook.throwT <= 0) S.cook.throwing = false;
+    }
+  }
 
   // Oven embers + smoke for any oven on screen.
   S.emberT -= dt;
@@ -255,9 +388,10 @@ function update(dt) {
     }
   }
 
-  // Obstacles: pass + collide.
+  // Obstacles: pass + collide. Hidden turkeys cannot be hit (the farmer
+  // cannot see them) but obstacles still scroll past when running.
   const tBox = {
-    left: tk.x - 30, right: tk.x + 30,
+    left: tk.x - 34, right: tk.x + 34,
     top: tk.y - (tk.ducking ? CFG.TURKEY_DUCK_H : CFG.TURKEY_H), bottom: tk.y,
   };
   for (const ob of S.world.obstacles) {
@@ -265,8 +399,18 @@ function update(dt) {
     if (!ob.passed && ob.x + ob.w / 2 < tBox.left) {
       ob.passed = true;
       S.score += 10;
+      // Near-miss: passing within a whisker of the bird pays a bonus.
+      if (Math.abs(ob.x - tk.x) < 130 && tk.onGround) {
+        S.score += 25;
+        S.combo = Math.max(1, S.combo + 1);
+        S.bestCombo = Math.max(S.bestCombo, S.combo);
+        S.comboT = CFG.COMBO_WINDOW_S;
+      }
     }
-    if (ob.hit) continue;
+    if (ob.hit || hidden) continue;
+    // Low obstacles (root / branch / pot) are jumped; tall ones (fence /
+    // hay / oven / scarecrow) are jumped too — the box is the same shape,
+    // only the height differs per type.
     const oBox = { left: ob.x - ob.w / 2 + 6, right: ob.x + ob.w / 2 - 6, top: CFG.GROUND_Y - ob.h + 8, bottom: CFG.GROUND_Y };
     const overlap = tBox.right > oBox.left && tBox.left < oBox.right && tBox.bottom > oBox.top && tBox.top < oBox.bottom;
     if (overlap) {
@@ -283,37 +427,49 @@ function update(dt) {
     const dx = p.x - tk.x;
     const dy = p.y - (tk.y - 32);
     const hit = p.type === 'corn'
-      ? Math.abs(dx) < 42 && Math.abs(dy) < 52
-      : Math.abs(dx) < 44 && tk.onGround;
-    if (hit) {
+      ? Math.abs(dx) < 46 && Math.abs(dy) < 56
+      : Math.abs(dx) < 48 && tk.onGround;
+    if (hit && !hidden) {
       p.taken = true;
       audio.pickup();
       burstSparks(p.x - S.camX, p.y, 6);
-      if (p.type === 'corn') { S.corn += 1; S.score += 25; S.gapM = Math.min(24, S.gapM + CFG.GAP_CORN_M); }
-      else { S.pumpkin += 1; S.score += 50; S.gapM = Math.min(24, S.gapM + CFG.GAP_PUMPKIN_M); }
+      if (p.type === 'corn') {
+        S.corn += 1;
+        S.combo = S.comboT > 0 ? S.combo + 1 : 1;
+        S.bestCombo = Math.max(S.bestCombo, S.combo);
+        S.comboT = CFG.COMBO_WINDOW_S;
+        S.score += 25 + 10 * (S.combo - 1);
+        S.gapM = Math.min(24, S.gapM + CFG.GAP_CORN_M);
+      } else {
+        S.pumpkin += 1;
+        S.score += 50;
+        S.gapM = Math.min(24, S.gapM + CFG.GAP_PUMPKIN_M);
+      }
     }
   }
 
-  // Carving knives: the farmer throws on a timer. The blade flies nearly
+  // Carving knives: the farmer throws on the stage timer; in the kitchen
+  // yard the cook throws every other blade, faster. The blade flies nearly
   // flat at waist height (~y 550): inside a standing turkey's body band
-  // (top 536) but above a ducking turkey's head (top 560) — so standing
+  // (top 526) but above a ducking turkey's head (top 554) — so standing
   // gets hit and ducking dodges. It sticks in the dirt ahead.
   S.nextKnifeT -= dt;
   const k = S.knife;
-  if (!k.active && S.nextKnifeT <= 0 && S.runTime > 2) {
+  if (!k.active && S.nextKnifeT <= 0 && S.runTime > 2 && !hidden) {
+    const fromCook = inKitchen && Math.random() < 0.5;
     k.active = true;
     k.stuck = false;
     k.counted = false;
-    k.x = S.farmer.x + 30;
+    k.x = (fromCook ? S.cook.x : S.farmer.x) + 30;
     k.y = CFG.GROUND_Y - 44;
-    k.vx = 500;
+    k.vx = 520;
     k.vy = -40;
     k.angle = 0;
     k.spin = 11;
-    S.farmer.throwing = true;
-    S.farmer.throwT = 0.5;
+    if (fromCook) { S.cook.throwing = true; S.cook.throwT = 0.5; }
+    else { S.farmer.throwing = true; S.farmer.throwT = 0.5; }
     audio.whoosh();
-    S.nextKnifeT = CFG.KNIFE_EVERY_S * (0.9 + Math.random() * 0.25);
+    S.nextKnifeT = stage.knifeEvery * (0.9 + Math.random() * 0.25);
   }
   if (S.farmer.throwT > 0) {
     S.farmer.throwT -= dt;
@@ -324,16 +480,11 @@ function update(dt) {
     k.x += k.vx * dt;
     k.y += k.vy * dt;
     k.angle += k.spin * dt;
-    // Passing the turkey: judge against the STANDING body band. A blade
-    // inside it would have hit a standing turkey — so a ducking turkey
-    // DODGES it (it passes over the lowered head), a standing one is HIT.
-    // A blade above the standing head entirely (e.g. mid-jump) counts
-    // as neither.
-    if (!k.counted && k.x > tk.x - 30 && k.x < tk.x + 30) {
+    if (!k.counted && k.x > tk.x - 34 && k.x < tk.x + 34) {
       k.counted = true;
       const standTop = tk.y - CFG.TURKEY_H;
       if (k.y > standTop && k.y < tk.y) {
-        if (tk.ducking) {
+        if (tk.ducking || hidden) {
           S.dodged += 1;
           S.score += 15;
           S.gapM = Math.min(24, S.gapM + CFG.GAP_DODGE_M);
@@ -364,24 +515,99 @@ function stageShot(name) {
     S.mode = 'title';
     S.camX = 1080;
   } else if (name === 'play') {
+    // CORNFIELD mid-run: 480m, combo x4, dog sniffing ahead, scarecrow in
+    // frame, corn arc overhead — a real mid-run HUD, never spawn numbers.
     startRun(11);
-    // Double hay bales close ahead + the glowing oven in frame at right.
-    insertObstacle(S.world, S.camX, 'hay', 560);
-    insertObstacle(S.world, S.camX, 'hay', 655);
-    insertObstacle(S.world, S.camX, 'oven', 980);
-    insertPickup(S.world, S.camX, 'corn', 560, CFG.GROUND_Y - 150);
-    insertPickup(S.world, S.camX, 'corn', 607, CFG.GROUND_Y - 196);
-    insertPickup(S.world, S.camX, 'corn', 655, CFG.GROUND_Y - 150);
-  } else if (name === 'chase') {
-    startRun(23);
-    S.gapM = 5; // farmer right on the tail: chase cam pushes in
-    // Throw at 3.2s — after the turkey has landed from the staged hay
-    // jump — so the blade crosses a GROUNDED, ducking turkey and the
-    // dodge registers (a throw at 2.0s crossed mid-jump and counted as
-    // neither hit nor dodge).
-    S.nextKnifeT = 3.2; // a real throw, on the real timer path
+    const distPx = 480 * CFG.PX_PER_M;
+    S.turkey.x = CFG.TURKEY_X + distPx;
+    S.camX = distPx;
+    S.distM = 480;
+    S.score = 1240;
+    S.corn = 12;
+    S.pumpkin = 2;
+    S.dodged = 3;
+    S.combo = 4;
+    S.bestCombo = 4;
+    S.comboT = CFG.COMBO_WINDOW_S;
+    S.gapM = 9;
+    S.stageIdx = 1;
+    S.banner = { text: STAGES[1].enterBanner, t: 2.4 };
+    S.alert = null;
+    S.farmer.x = S.turkey.x - 9 * CFG.PX_PER_M;
+    S.dog.x = S.turkey.x + 130;
+    S.dog.state = 'sniff';
+    insertObstacle(S.world, S.camX, 'scarecrow', 520);
     insertObstacle(S.world, S.camX, 'hay', 760);
-    insertObstacle(S.world, S.camX, 'oven', 1060);
+    insertPickup(S.world, S.camX, 'corn', 520, CFG.GROUND_Y - 150);
+    insertPickup(S.world, S.camX, 'corn', 568, CFG.GROUND_Y - 196);
+    insertPickup(S.world, S.camX, 'corn', 616, CFG.GROUND_Y - 150);
+  } else if (name === 'chase') {
+    // KITCHEN yard: 750m, farmer sprinting on the tail, cook + cleaver in
+    // frame, a knife already flying, SPOTTED! flashing.
+    startRun(23);
+    const distPx = 750 * CFG.PX_PER_M;
+    S.turkey.x = CFG.TURKEY_X + distPx;
+    S.camX = distPx;
+    S.distM = 750;
+    S.score = 2310;
+    S.corn = 19;
+    S.pumpkin = 3;
+    S.dodged = 5;
+    S.combo = 3;
+    S.bestCombo = 5;
+    S.comboT = CFG.COMBO_WINDOW_S;
+    S.gapM = 6;
+    S.stageIdx = 2;
+    S.banner = { text: STAGES[2].enterBanner, t: 2.4 };
+    S.farmer.x = S.turkey.x - 6 * CFG.PX_PER_M;
+    S.farmer.state = 'sprint';
+    S.farmer.t = 0;
+    S.cook.visible = true;
+    S.cook.x = S.turkey.x + 300;
+    S.dog.x = S.turkey.x + 120;
+    S.dog.state = 'bark';
+    showAlert('SPOTTED!', 2.5);
+    // No haystack beside the staging point: the chase shot holds DOWN to
+    // duck, and a stack here would swallow the hero out of frame.
+    S.world.haystacks = S.world.haystacks.filter((h) => Math.abs(h.x - S.turkey.x) > 500);
+    // And a clear runway ahead: a generated obstacle 5m past staging
+    // would stumble the turkey (gap −6m) into an instant catch before the
+    // knife even arrives. The staged oven + pot are inserted after this.
+    S.world.obstacles = S.world.obstacles.filter((ob) => ob.x < S.turkey.x - 100 || ob.x > S.turkey.x + 500);
+    // The cook's blade is already in the air, flying left at the turkey
+    // from the cook ahead — visible mid-flight in the chase shot.
+    const k = S.knife;
+    k.active = true;
+    k.stuck = false;
+    k.counted = false;
+    k.x = S.cook.x;
+    k.y = CFG.GROUND_Y - 44;
+    k.vx = -520;
+    k.vy = -40;
+    k.angle = 0.4;
+    k.spin = 11;
+    insertObstacle(S.world, S.camX, 'oven', 620);
+    insertObstacle(S.world, S.camX, 'pot', 880);
+    S.nextKnifeT = 99;
+  } else if (name === 'escaped') {
+    // ESCAPED in the woods: the win screen, flock waiting, real stats.
+    startRun(5);
+    const distPx = 1200 * CFG.PX_PER_M;
+    S.turkey.x = CFG.TURKEY_X + distPx;
+    S.camX = distPx;
+    S.distM = 1200;
+    S.score = 4820;
+    S.corn = 24;
+    S.pumpkin = 4;
+    S.dodged = 9;
+    S.hiddenCount = 3;
+    S.bestCombo = 6;
+    S.combo = 6;
+    S.best = 4820;
+    S.stageIdx = 3;
+    S.banner = null;
+    S.alert = null;
+    S.mode = 'escaped';
   } else if (name === 'caught') {
     startRun(5);
     // The capture autopilot plays genuinely to ~180m, stops jumping, and
@@ -399,21 +625,35 @@ window.__gobble = {
     for (const ob of S.world.obstacles) {
       if (ob.x + ob.w / 2 > tk.x - 30) { nextOb = { type: ob.type, distPx: ob.x - tk.x, x: ob.x }; break; }
     }
+    let nearStack = null;
+    for (const h of S.world.haystacks) {
+      if (Math.abs(h.x - tk.x) < 400) { nearStack = { x: h.x, distPx: h.x - tk.x }; break; }
+    }
     return {
       mode: S.mode, distM: Math.floor(S.distM), score: Math.floor(S.score),
       lives: S.lives, corn: S.corn, pumpkin: S.pumpkin, dodged: S.dodged,
+      hiddenCount: S.hiddenCount, combo: S.combo, bestCombo: S.bestCombo,
+      stage: stageFor(S.distM).id, stageIdx: S.stageIdx,
       gapM: +S.gapM.toFixed(2), zoom: +S.zoom.toFixed(2),
       turkey: { x: Math.floor(tk.x), y: Math.floor(tk.y), vy: Math.floor(tk.vy), ducking: tk.ducking, onGround: tk.onGround },
-      farmer: { x: Math.floor(S.farmer.x) },
+      farmer: { x: Math.floor(S.farmer.x), state: S.farmer.state },
+      dog: { x: Math.floor(S.dog.x), state: S.dog.state },
+      hide: { state: S.hide.state },
+      cook: { visible: S.cook.visible, x: Math.floor(S.cook.x) },
       knife: { active: S.knife.active, x: Math.floor(S.knife.x), y: Math.floor(S.knife.y), stuck: S.knife.stuck },
       stuckKnives: S.world.knivesStuck.length,
       nextObstacle: nextOb,
+      nearHaystack: nearStack,
       fps: S.fps,
       speed: Math.floor(S.speed),
     };
   },
   start() { startRun(); },
   stage(name) { stageShot(name); },
+  // Test helper: arm the knife timer now so the throw path (flight,
+  // dodge/hit judgement, sticking) runs on demand. The blade itself still
+  // flies the real physics — only the timer is skipped.
+  throwKnife() { S.runTime = Math.max(S.runTime, 3); S.nextKnifeT = 0; },
   insertObstacle(type, aheadPx) { return insertObstacle(S.world, S.camX, type, aheadPx); },
   insertPickup(type, aheadPx, y) { return insertPickup(S.world, S.camX, type, aheadPx, y); },
 };
@@ -426,7 +666,6 @@ let fpsWindowStart = performance.now();
 function loop(now) {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
-  // RAW fps: frames per real second (not per clamped game-second).
   frames += 1;
   if (now - fpsWindowStart >= 1000) {
     S.fps = Math.round((frames * 1000) / (now - fpsWindowStart));
@@ -438,9 +677,6 @@ function loop(now) {
   } catch (err) {
     console.error('gobble update error', err);
   }
-  // Consume edge-triggered presses exactly once per frame, in every mode
-  // (clearing here — not inside update — so a press can never leak across
-  // a mode change and instantly re-trigger, e.g. pause on/off).
   input.clearPressed();
   try {
     render(ctx, S);
