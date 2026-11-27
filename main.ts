@@ -1,11 +1,10 @@
-// Gobble Dash — a turkey escape game for make.fun turkey-run-game-01 (Node 22,
-// standard library only). The game is this directory's game/ folder, plain static
-// files a desktop browser loads offline (game/index.html and its ES modules, no
-// library and no network request), and the program hands it in: it copies game/ and
-// screenshots/ from beside this file to /output and writes /output/dossier.json,
-// the summary the judge reads, with the vendored make.fun library.
+// Gobble Dash v2 entrypoint (Node 22, standard library only): the game is
+// this directory's game/ folder, plain static files a desktop browser loads
+// offline (game/index.html and its ES modules, no library and no network
+// request), and the program hands it in. It copies game/ and screenshots/
+// from beside this file to /output and writes /output/dossier.json, the
+// summary the judge reads, with the vendored make.fun library.
 //
-// Serve it locally with any static server, then open game/index.html.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 

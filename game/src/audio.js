@@ -1,44 +1,51 @@
-// Tiny WebAudio synth: every sound is an oscillator, no audio files.
-// Created lazily on the first user gesture (browsers block autoplay otherwise);
-// screenshot staging never touches it, so it cannot error headless.
+// Gobble Dash v2 — tiny WebAudio synth sounds. Fresh authoring.
+// No audio files: every effect is an oscillator blip. The context is created
+// lazily on the first key press (autoplay policy) and every call is guarded.
 export function createAudio() {
   let ctx = null;
+  let muted = false;
+
   function ensure() {
     if (ctx) return ctx;
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return null;
       ctx = new AC();
-    } catch {
-      return null;
-    }
+    } catch (e) { ctx = null; }
     return ctx;
   }
-  function blip(freqA, freqB, seconds, type, gain) {
+
+  function tone(freqA, freqB, dur, type, vol) {
+    if (muted) return;
     const c = ensure();
     if (!c) return;
     try {
-      const t = c.currentTime;
+      const t0 = c.currentTime;
       const o = c.createOscillator();
       const g = c.createGain();
-      o.type = type;
-      o.frequency.setValueAtTime(freqA, t);
-      o.frequency.exponentialRampToValueAtTime(Math.max(1, freqB), t + seconds);
-      g.gain.setValueAtTime(gain, t);
-      g.gain.exponentialRampToValueAtTime(0.001, t + seconds);
+      o.type = type || 'sine';
+      o.frequency.setValueAtTime(freqA, t0);
+      if (freqB) o.frequency.exponentialRampToValueAtTime(Math.max(1, freqB), t0 + dur);
+      g.gain.setValueAtTime(vol || 0.12, t0);
+      g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
       o.connect(g).connect(c.destination);
-      o.start(t);
-      o.stop(t + seconds + 0.02);
-    } catch {
-      // Sound is garnish; a blocked context must never break the game.
-    }
+      o.start(t0);
+      o.stop(t0 + dur + 0.02);
+    } catch (e) { /* audio is decoration, never fatal */ }
   }
+
   return {
     unlock() { ensure(); },
-    jump() { blip(280, 620, 0.14, 'sine', 0.12); },
-    pickup() { blip(660, 660, 0.07, 'triangle', 0.1); setTimeout(() => blip(880, 880, 0.09, 'triangle', 0.1), 60); },
-    hit() { blip(180, 60, 0.25, 'sawtooth', 0.16); },
-    gobble() { blip(520, 300, 0.09, 'square', 0.07); setTimeout(() => blip(480, 260, 0.09, 'square', 0.07), 110); setTimeout(() => blip(430, 220, 0.12, 'square', 0.07), 220); },
-    win() { [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => blip(f, f, 0.16, 'triangle', 0.12), i * 120)); },
+    toggleMute() { muted = !muted; return muted; },
+    jump() { tone(420, 760, 0.16, 'sine', 0.1); },
+    pickup() { tone(880, 1320, 0.1, 'triangle', 0.1); },
+    dodge() { tone(300, 90, 0.22, 'sawtooth', 0.06); },
+    thud() { tone(140, 60, 0.22, 'square', 0.12); },
+    whoosh() { tone(900, 220, 0.28, 'sawtooth', 0.05); },
+    caught() { tone(320, 70, 0.6, 'sawtooth', 0.12); },
+    win() {
+      tone(523, 523, 0.12, 'triangle', 0.1);
+      setTimeout(() => tone(659, 659, 0.12, 'triangle', 0.1), 110);
+      setTimeout(() => tone(784, 784, 0.22, 'triangle', 0.1), 220);
+    },
   };
 }

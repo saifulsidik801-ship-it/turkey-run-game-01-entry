@@ -1,71 +1,33 @@
-// Keyboard + mouse input. Arrows/WASD to run and jump, S/Down to duck, P to pause,
-// Space/Enter/click to confirm (start / restart). Actions are consumed once per frame.
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-export const ACTION_JUMP = 4;
-export const ACTION_DUCK = 8;
+// Gobble Dash v2 — keyboard input. Fresh authoring.
+// ARROWS / WASD run, SPACE / UP / W jump, DOWN / S duck, P pause,
+// ENTER / SPACE start + restart, M mute.
+export function createInput() {
+  const keys = new Set();
+  const pressed = new Set(); // edge-triggered, consumed by the game each frame
+  let onFirstKey = null;
 
-const KEYMAP = {
-  ArrowLeft: 'left', KeyA: 'left',
-  ArrowRight: 'right', KeyD: 'right',
-  ArrowUp: 'up', KeyW: 'up', Space: 'up',
-  ArrowDown: 'down', KeyS: 'down',
-  Enter: 'confirm', KeyP: 'pause', Escape: 'pause',
-};
-
-export function createInput(canvas) {
-  const held = new Set();
-  let actions = 0;
-  let jumpQueued = false;
-
-  function press(action) {
-    actions |= action;
-    if (action & ACTION_JUMP) jumpQueued = true;
+  function down(e) {
+    if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
+    if (!e.repeat) pressed.add(e.code);
+    keys.add(e.code);
+    if (onFirstKey) { const f = onFirstKey; onFirstKey = null; f(); }
   }
-
-  function onKeyDown(event) {
-    const key = KEYMAP[event.code];
-    if (!key) return;
-    event.preventDefault();
-    if (event.repeat) return;
-    held.add(key);
-    if (key === 'up') press(ACTION_JUMP | ACTION_CONFIRM);
-    if (key === 'confirm') press(ACTION_CONFIRM);
-    if (key === 'pause') press(ACTION_PAUSE);
+  function up(e) {
+    keys.delete(e.code);
   }
-
-  function onKeyUp(event) {
-    held.delete(KEYMAP[event.code]);
-  }
-
-  function onPointer(event) {
-    event.preventDefault();
-    press(ACTION_JUMP | ACTION_CONFIRM);
-  }
-
-  window.addEventListener('keydown', onKeyDown);
-  window.addEventListener('keyup', onKeyUp);
-  canvas.addEventListener('pointerdown', onPointer);
+  window.addEventListener('keydown', down);
+  window.addEventListener('keyup', up);
 
   return {
-    direction() {
-      let d = 0;
-      if (held.has('left')) d -= 1;
-      if (held.has('right')) d += 1;
-      return d;
-    },
-    ducking() {
-      return held.has('down');
-    },
-    jumpPressed() {
-      const j = jumpQueued;
-      jumpQueued = false;
-      return j;
-    },
-    takeActions() {
-      const a = actions;
-      actions = 0;
-      return a;
-    },
+    held(code) { return keys.has(code); },
+    // True once per physical press; the game clears the set every frame.
+    wasPressed(code) { return pressed.has(code); },
+    clearPressed() { pressed.clear(); },
+    setFirstKeyListener(fn) { onFirstKey = fn; },
+    get right() { return keys.has('ArrowRight') || keys.has('KeyD'); },
+    get left() { return keys.has('ArrowLeft') || keys.has('KeyA'); },
+    get jump() { return keys.has('Space') || keys.has('ArrowUp') || keys.has('KeyW'); },
+    get duck() { return keys.has('ArrowDown') || keys.has('KeyS'); },
+    get sprint() { return this.right; },
   };
 }
